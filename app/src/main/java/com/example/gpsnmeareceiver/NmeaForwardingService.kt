@@ -6,9 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.LinkProperties
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import java.io.BufferedReader
@@ -24,8 +23,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 data class ConnectedClient(
     val address: String,
-    val socket: Socket,
-    var enabled: Boolean = true
+    val socket: Socket?,
+    var enabled: Boolean = true,
+    var connected: Boolean = true
 )
 
 class NmeaForwardingService : Service() {
@@ -59,6 +59,7 @@ class NmeaForwardingService : Service() {
     var onNmeaReceived: ((String) -> Unit)? = null
     var onLocationUpdated: ((Double, Double, Double) -> Unit)? = null
     var onClientListChanged: ((List<ConnectedClient>) -> Unit)? = null
+    var onClientActivity: ((String) -> Unit)? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -70,17 +71,24 @@ class NmeaForwardingService : Service() {
     fun getClients(): List<ConnectedClient> = connectedClients.toList()
 
     fun setClientEnabled(address: String, enabled: Boolean) {
-        connectedClients.find { it.address == address }?.let { client ->
-            client.enabled = enabled
-            if (!enabled) {
-                blockedAddresses[address] = true
-                try { client.socket.close() } catch (_: Exception) {}
-            } else {
-                blockedAddresses.remove(address)
+        if (enabled) {
+            // Re-enable: remove from blocked list, remove stale entry so client can reconnect
+            blockedAddresses.remove(address)
+            connectedClients.removeAll { it.address == address && !it.connected }
+            onClientListChanged?.invoke(connectedClients.toList())
+            onStatusChanged?.invoke("Unblocked $address — client may reconnect")
+        } else {
+            // Disable: block and disconnect
+            blockedAddresses[address] = true
+            connectedClients.find { it.address == address && it.connected }?.let { client ->
+                client.enabled = false
+                try { client.socket?.close() } catch (_: Exception) {}
             }
             onClientListChanged?.invoke(connectedClients.toList())
         }
     }
+
+    fun getBlockedAddresses(): Set<String> = blockedAddresses.keys.toSet()
 
     fun startServer(port: Int = DEFAULT_PORT) {
         if (isRunning) return
@@ -157,6 +165,9 @@ class NmeaForwardingService : Service() {
                 while (isRunning && !socket.isClosed) {
                     val line = reader.readLine() ?: break
 
+                    // Signal activity on any received data
+                    onClientActivity?.invoke(clientIp)
+
                     // Ignore oversized lines
                     if (line.length > MAX_NMEA_LINE_LENGTH) continue
 
@@ -179,8 +190,12 @@ class NmeaForwardingService : Service() {
             } catch (_: Exception) {
                 // Client disconnected or read error
             } finally {
-                connectedClients.remove(client)
+                client.connected = false
                 try { socket.close() } catch (_: Exception) {}
+                if (!blockedAddresses.containsKey(client.address)) {
+                    // Normal disconnect: remove from list
+                    connectedClients.remove(client)
+                }
                 onClientListChanged?.invoke(connectedClients.toList())
                 onStatusChanged?.invoke("Client disconnected: ${client.address}")
             }
@@ -191,20 +206,26 @@ class NmeaForwardingService : Service() {
         // Always allow loopback
         if (remoteAddress.isLoopbackAddress) return true
 
-        val connectivityManager = getSystemService(ConnectivityManager::class.java)
-        val activeNetwork = connectivityManager.activeNetwork
-        val linkProperties: LinkProperties = connectivityManager.getLinkProperties(activeNetwork)
-            ?: return false
+        // Check against all local network interfaces (not just active network)
+        // This handles WiFi, ethernet, USB tethering, etc.
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
 
-        for (linkAddress in linkProperties.linkAddresses) {
-            val localAddr = linkAddress.address
-            if (localAddr !is Inet4Address) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val localAddr = ifAddr.address
+                    if (localAddr !is Inet4Address) continue
 
-            val prefixLength = linkAddress.prefixLength
-            if (isSameSubnet(localAddr, remoteAddress, prefixLength)) {
-                return true
+                    val prefixLength = ifAddr.networkPrefixLength.toInt()
+                    if (isSameSubnet(localAddr, remoteAddress, prefixLength)) {
+                        return true
+                    }
+                }
             }
-        }
+        } catch (_: Exception) {}
+
         return false
     }
 
@@ -234,7 +255,7 @@ class NmeaForwardingService : Service() {
         isRunning = false
         // Close all client sockets
         for (client in connectedClients) {
-            try { client.socket.close() } catch (_: Exception) {}
+            try { client.socket?.close() } catch (_: Exception) {}
         }
         connectedClients.clear()
         try { serverSocket?.close() } catch (_: Exception) {}
@@ -273,15 +294,17 @@ class NmeaForwardingService : Service() {
     }
 
     private fun createNotificationChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "NMEA Forwarding",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "NMEA location forwarding service"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "NMEA Forwarding",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "NMEA location forwarding service"
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
         }
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(channel)
     }
 
     private fun buildNotification(): Notification {
@@ -297,7 +320,5 @@ class NmeaForwardingService : Service() {
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
-    }
-}
     }
 }

@@ -58,4 +58,4 @@ Open in Android Studio and build, or use Gradle:
 
 ## Version
 
-0.5
+0.5.1

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NMEA Forwarding Server</string>
+    <string name="status_stopped">Status: Stopped</string>
+    <string name="status_listening">Status: Listening</string>
+    <string name="nmea_label">NMEA Sentences:</string>
+    <string name="clients_label">Connected Clients:</string>
+    <string name="no_clients">No clients connected</string>
+    <string name="btn_start">Start Server</string>
+    <string name="btn_stop">Stop Server</string>
+</resources>
